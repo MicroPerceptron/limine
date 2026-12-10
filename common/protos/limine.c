@@ -417,6 +417,187 @@ static char *get_image_str(uint64_t addr) {
     return ret;
 }
 
+#if defined (UEFI)
+// MicroPerceptron firmware variables feature. EXTENSIONS.md is the contract.
+
+#define MP_FWVAR_OMIT ((uint16_t)0xffff)
+
+struct mp_fwvar_plan {
+    CHAR16 name[LIMINE_MP_FIRMWARE_VARIABLE_NAME_SIZE];
+    size_t name_len;
+    EFI_GUID guid;
+    EFI_STATUS efi_status;
+    UINT32 attributes;
+    UINTN size;
+    uint16_t status;
+    uint32_t record_size;
+};
+
+// 0 unless the field holds a NUL-terminated printable-ASCII name.
+static size_t mp_fwvar_name_len(const char *name) {
+    for (size_t i = 0; i < LIMINE_MP_FIRMWARE_VARIABLE_NAME_SIZE; i++) {
+        if (name[i] == '\0') {
+            return i;
+        }
+        if (name[i] < 0x20 || name[i] > 0x7e) {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+static uint32_t mp_fwvar_efi_status(EFI_STATUS status) {
+    uint32_t ret = (uint32_t)(status & 0x7fffffff);
+    if (EFI_ERROR(status)) {
+        ret |= LIMINE_MP_FIRMWARE_VARIABLE_EFI_ERROR;
+    }
+    return ret;
+}
+
+static uint32_t mp_fwvar_record_size(size_t name_len, size_t data_size) {
+    // Bounded by NAME_SIZE and MAX_DATA, so this cannot overflow 32 bits.
+    size_t size = LIMINE_MP_FIRMWARE_VARIABLE_RECORD_SIZE + name_len + data_size;
+    return (uint32_t)((size + 7) & ~(size_t)7);
+}
+
+static void mp_fwvar_build(struct limine_mp_firmware_variables_request *request,
+                           struct limine_mp_firmware_variables_response *response) {
+    if (request->name_count == 0
+     || request->name_count > LIMINE_MP_FIRMWARE_VARIABLES_MAX_NAMES) {
+        printv("limine: Firmware variable request names %U variables, refused\n",
+               request->name_count);
+        return;
+    }
+
+    size_t count = request->name_count;
+    const struct limine_mp_firmware_variable_name *names =
+        get_image_ptr(request->names,
+                      count * sizeof(struct limine_mp_firmware_variable_name), 1);
+    if (names == NULL) {
+        printv("limine: Firmware variable names are outside the executable, refused\n");
+        return;
+    }
+
+    struct mp_fwvar_plan *plan = ext_mem_alloc_counted(count, sizeof(struct mp_fwvar_plan));
+
+    // A malformed name is the executable's bug: no snapshot at all.
+    for (size_t i = 0; i < count; i++) {
+        size_t len = mp_fwvar_name_len(names[i].name);
+        if (len == 0) {
+            printv("limine: Firmware variable name %U is malformed, refused\n", (uint64_t)i);
+            pmm_free(plan, count * sizeof(struct mp_fwvar_plan));
+            return;
+        }
+        plan[i].name_len = len;
+        for (size_t j = 0; j < len; j++) {
+            plan[i].name[j] = (CHAR16)names[i].name[j];
+        }
+        plan[i].name[len] = 0;
+        memcpy(&plan[i].guid, names[i].vendor_guid, sizeof(EFI_GUID));
+    }
+
+    uint32_t used = LIMINE_MP_FIRMWARE_VARIABLES_HEADER_SIZE;
+    uint32_t record_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        struct mp_fwvar_plan *p = &plan[i];
+        p->size = 0;
+        p->attributes = 0;
+        p->efi_status = gRT->GetVariable(p->name, &p->guid, &p->attributes, &p->size, NULL);
+
+        if (p->efi_status == EFI_NOT_FOUND) {
+            p->status = MP_FWVAR_OMIT;
+            continue;
+        }
+
+        if (p->efi_status == EFI_BUFFER_TOO_SMALL
+         || (p->efi_status == EFI_SUCCESS && p->size == 0)) {
+            p->status = p->size > LIMINE_MP_FIRMWARE_VARIABLE_MAX_DATA
+                ? LIMINE_MP_FIRMWARE_VARIABLE_TOO_LARGE
+                : LIMINE_MP_FIRMWARE_VARIABLE_PRESENT;
+        } else {
+            p->status = LIMINE_MP_FIRMWARE_VARIABLE_READ_ERROR;
+        }
+
+        size_t data = p->status == LIMINE_MP_FIRMWARE_VARIABLE_PRESENT ? p->size : 0;
+        p->record_size = mp_fwvar_record_size(p->name_len, data);
+        if (p->status == LIMINE_MP_FIRMWARE_VARIABLE_PRESENT
+         && used + p->record_size > LIMINE_MP_FIRMWARE_VARIABLES_MAX_SNAPSHOT) {
+            // Recorded, never silently dropped.
+            p->status = LIMINE_MP_FIRMWARE_VARIABLE_TOO_LARGE;
+            p->record_size = mp_fwvar_record_size(p->name_len, 0);
+        }
+        // Data-less records (at most 64 of 104 bytes) may pass MAX_SNAPSHOT.
+        used += p->record_size;
+        record_count++;
+    }
+
+    // Whole pages of its own, so the snapshot can be granted alone.
+    uint64_t snapshot_size = ALIGN_UP((uint64_t)used, 4096,
+                                      panic(true, "limine: Firmware variable snapshot overflow"));
+    uint8_t *snapshot = ext_mem_alloc_type_aligned(snapshot_size,
+                                                   MEMMAP_BOOTLOADER_RECLAIMABLE, 4096);
+
+    struct limine_mp_firmware_variables_header *header = (void *)snapshot;
+    header->magic = LIMINE_MP_FIRMWARE_VARIABLES_MAGIC;
+    header->format = LIMINE_MP_FIRMWARE_VARIABLES_FORMAT;
+    header->header_size = LIMINE_MP_FIRMWARE_VARIABLES_HEADER_SIZE;
+    header->record_count = record_count;
+    header->used_size = used;
+
+    uint32_t offset = LIMINE_MP_FIRMWARE_VARIABLES_HEADER_SIZE;
+    for (size_t i = 0; i < count; i++) {
+        struct mp_fwvar_plan *p = &plan[i];
+        if (p->status == MP_FWVAR_OMIT) {
+            continue;
+        }
+
+        struct limine_mp_firmware_variable_record *record = (void *)(snapshot + offset);
+        uint8_t *name = snapshot + offset + LIMINE_MP_FIRMWARE_VARIABLE_RECORD_SIZE;
+        uint8_t *data = name + p->name_len;
+
+        memcpy(record->vendor_guid, &p->guid, sizeof(record->vendor_guid));
+        for (size_t j = 0; j < p->name_len; j++) {
+            name[j] = (uint8_t)p->name[j];
+        }
+        record->name_len = (uint8_t)p->name_len;
+        record->record_size = p->record_size;
+        record->reported_size = (uint32_t)MIN(p->size, (UINTN)UINT32_MAX);
+        record->attributes = p->attributes;
+
+        if (p->status == LIMINE_MP_FIRMWARE_VARIABLE_PRESENT && p->size != 0) {
+            UINTN got = p->size;
+            UINT32 attributes = 0;
+            EFI_STATUS status = gRT->GetVariable(p->name, &p->guid, &attributes, &got, data);
+            if (status == EFI_SUCCESS && got <= p->size) {
+                record->attributes = attributes;
+                record->data_size = (uint32_t)got;
+                record->efi_status = mp_fwvar_efi_status(status);
+            } else {
+                memset(data, 0, p->size);
+                p->status = LIMINE_MP_FIRMWARE_VARIABLE_READ_ERROR;
+                record->efi_status = mp_fwvar_efi_status(status);
+            }
+        } else {
+            record->efi_status = p->status == LIMINE_MP_FIRMWARE_VARIABLE_READ_ERROR
+                ? mp_fwvar_efi_status(p->efi_status) : 0;
+        }
+        record->status = p->status;
+
+        printv("limine: Firmware variable %U: status %u, %u of %u bytes\n",
+               (uint64_t)i, (uint32_t)record->status, record->data_size,
+               record->reported_size);
+
+        offset += p->record_size;
+    }
+
+    pmm_free(plan, count * sizeof(struct mp_fwvar_plan));
+
+    response->revision = 0;
+    response->snapshot_size = snapshot_size;
+    response->snapshot = reported_addr(snapshot);
+}
+#endif
+
 static struct limine_file get_file(struct file_handle *file, char *cmdline) {
     struct limine_file ret = {0};
 
@@ -1248,6 +1429,26 @@ FEAT_START
     est_response->address = (base_revision <= 2 || base_revision >= 5) ? reported_addr(gST) : (uintptr_t)gST;
 
     est_request->response = reported_addr(est_response);
+FEAT_END
+
+    // MicroPerceptron firmware variables feature, before ExitBootServices
+FEAT_START
+    struct limine_mp_firmware_variables_request *fwvar_request =
+        get_request(fwvar_request, LIMINE_MP_FIRMWARE_VARIABLES_REQUEST_ID);
+    if (fwvar_request == NULL) {
+        break; // next feature
+    }
+
+    struct limine_mp_firmware_variables_response *fwvar_response =
+        ext_mem_alloc(sizeof(struct limine_mp_firmware_variables_response));
+
+    mp_fwvar_build(fwvar_request, fwvar_response);
+    if (fwvar_response->snapshot == 0) {
+        pmm_free(fwvar_response, sizeof(struct limine_mp_firmware_variables_response));
+        break; // malformed request: no response
+    }
+
+    fwvar_request->response = reported_addr(fwvar_response);
 FEAT_END
 #endif
 

@@ -225,6 +225,25 @@ static volatile struct limine_mp_framebuffer_source_request source_request = {
     .revision = 0, .response = NULL,
 };
 
+// SecureBoot under EFI_GLOBAL_VARIABLE (8be4df61-93ca-11d2-aa0d-00e098032b8c),
+// which every UEFI firmware defines, plus a name no firmware defines.
+static const struct limine_mp_firmware_variable_name fwvar_names[] = {
+    { .vendor_guid = { 0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+                       0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c },
+      .name = "SecureBoot" },
+    { .vendor_guid = { 0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11,
+                       0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c },
+      .name = "LimineTestAbsentVariable" },
+};
+
+__attribute__((section(".limine_requests")))
+static volatile struct limine_mp_firmware_variables_request fwvar_request = {
+    .id = LIMINE_MP_FIRMWARE_VARIABLES_REQUEST_ID,
+    .revision = 0, .response = NULL,
+    .name_count = sizeof(fwvar_names) / sizeof(fwvar_names[0]),
+    .names = fwvar_names,
+};
+
 __attribute__((used, section(".limine_requests_end_marker")))
 static volatile uint64_t limine_requests_end_marker[] = LIMINE_REQUESTS_END_MARKER;
 
@@ -509,6 +528,35 @@ FEAT_START
         for (size_t j = 0; j < fb->mode_count; j++) {
             printf("  %lux%lux%lu\n", (unsigned long)fb->modes[j]->width, (unsigned long)fb->modes[j]->height, (unsigned long)fb->modes[j]->bpp);
         }
+    }
+FEAT_END
+
+FEAT_START
+    printf("\n");
+    if (fwvar_request.response == NULL) {
+        printf("Firmware variables not passed\n");
+        break;
+    }
+    struct limine_mp_firmware_variables_response *fwvar_response =
+        fwvar_request.response;
+    printf("Firmware variables feature, revision %lu\n", fwvar_response->revision);
+    struct limine_mp_firmware_variables_header *fwvar_header = fwvar_response->snapshot;
+    printf("Snapshot: %lu bytes, magic %x, format %u, %u record(s), %u used\n",
+           fwvar_response->snapshot_size, fwvar_header->magic,
+           fwvar_header->format, fwvar_header->record_count,
+           fwvar_header->used_size);
+    uint8_t *fwvar_cursor = (uint8_t *)fwvar_header + fwvar_header->header_size;
+    for (uint32_t i = 0; i < fwvar_header->record_count; i++) {
+        struct limine_mp_firmware_variable_record *record = (void *)fwvar_cursor;
+        const char *name = (const char *)record + LIMINE_MP_FIRMWARE_VARIABLE_RECORD_SIZE;
+        printf("Variable ");
+        for (uint8_t j = 0; j < record->name_len; j++) {
+            printf("%c", name[j]);
+        }
+        printf(": status %u, attributes %x, %u of %u bytes\n",
+               (unsigned)record->status, record->attributes, record->data_size,
+               record->reported_size);
+        fwvar_cursor += record->record_size;
     }
 FEAT_END
 
